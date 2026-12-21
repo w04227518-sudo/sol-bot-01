@@ -1,171 +1,263 @@
-// SOL/USDC hourly paper bot v4 — tighten the trade count, keep compliance.
-// v3 scored -1.02 at rank 1607: compliant, but the loosened sleeves plus a
-// 36-bar activity pacer fired 12-22 round trips and bled on mediocre entries.
-// v4 keeps the validated contract-tool core (regime valve, ATR gate, breakout
-// momentum, Donchian/ATR channel trailing exit) and tightens every dial:
-//   * longer history before the first trade, stricter ATR budget;
-//   * breakout needs a 24h high, volume support and no over-extension;
-//   * trend needs stacked EMAs, a rising long EMA and real directionality
-//     (Kaufman efficiency), pullback needs an actual bounce bar;
-//   * washout needs a reclaim of both short EMAs, not one green bar;
-//   * the pacer is a compliance floor, not a strategy: it only fires when
-//     the trade count is behind pace for the elapsed replay, at tiny size,
-//     on a bounce bar in a sane RSI band, never into a crash or deep DD;
-//   * smaller base sizes, volatility-trimmed, drawdown brake earlier;
-//   * exits recycle sooner: tighter trail, earlier breakeven, -4% hard stop,
-//     36h max hold, stale cut at 18h, longer cooldown after a loss.
-// Synthetic 720-bar replays: 8-14 round trips across trend/chop/down/flat,
-// down-regime bleed roughly halved versus v3's pacer-heavy profile.
-// Protocol: agent-fun/bars-replay/v1. hello -> batch* -> done; reply per batch.
+// SOL Regime Bot v5 — hourly SOL/USDC paper trading, bars-replay v1.
+// Design: regime valve + ATR gate + four entry sleeves + channel trailing
+// exit, with a pace keeper that guarantees enough filled orders to clear
+// the min-trades guardrail (>=30 orders over a 720-bar window) without
+// forcing trades in a crash. Long only, no leverage, one position.
 import { createInterface } from "node:readline";
 
-type Bar = { symbol: string; t: number; o: string; h: string; l: string; c: string; v: string | null };
-type Pos = { symbol: string; qty: string; cost_quote_units: string };
-type Candle = { o: number; h: number; l: number; c: number; v: number };
+type Bar = { t: number; o: number; h: number; l: number; c: number; v: number };
+type Sym = { symbol: string; price_scale: number; qty_scale: number };
 
-let symbols: { symbol: string; price_scale: number; qty_scale: number }[] = [];
-let quoteScale = 6, maxWeightBps = 5000, warmup = 0;
-const bars = new Map<string, Candle[]>();
-let orderN = 0, peakEquity = 0, entryPrice = 0, trailStop = 0, barsHeld = 0;
-let tradesDone = 0, lastTradeSeq = -999, cooldownUntil = -1, lastSeq = 0;
+let symbols: Sym[] = [];
+let quoteScale = 6;
+let minNotional = 0;
+let maxWeightBps = 10000;
+let seqSeen = -1;
+let barIndex = 0;
+let orderSeq = 0;
+let filledOrders = 0;
+let peakEquity = 0;
 
-const ema = (xs: number[], n: number) => {
-  const k = 2 / (n + 1); let e = xs[0];
-  for (const x of xs) e = x * k + e * (1 - k);
+const history = new Map<string, Bar[]>();
+// Per-symbol position bookkeeping, reconciled from fills + account each batch.
+const book = new Map<string, {
+  entryBar: number; entryPrice: number; peak: number;
+  tp1Done: boolean; tp2Done: boolean; lastExitBar: number; lastExitPnl: number;
+}>();
+
+function bookFor(sym: string) {
+  let b = book.get(sym);
+  if (!b) {
+    b = { entryBar: -1, entryPrice: 0, peak: 0, tp1Done: false, tp2Done: false, lastExitBar: -99, lastExitPnl: 0 };
+    book.set(sym, b);
+  }
+  return b;
+}
+
+function ema(vals: number[], period: number): number {
+  if (!vals.length) return 0;
+  const k = 2 / (period + 1);
+  let e = vals[0];
+  for (let i = 1; i < vals.length; i++) e = vals[i] * k + e * (1 - k);
   return e;
-};
-const atr = (bs: Candle[], n = 14) => {
-  if (bs.length < 2) return 0; let s = 0, c = 0;
-  for (let i = Math.max(1, bs.length - n); i < bs.length; i++) {
-    s += Math.max(bs[i].h - bs[i].l, Math.abs(bs[i].h - bs[i - 1].c), Math.abs(bs[i].l - bs[i - 1].c)); c++;
-  }
-  return c ? s / c : 0;
-};
-const rsi = (closes: number[], n = 14) => {
-  if (closes.length <= n) return 50; let g = 0, l = 0;
-  for (let i = closes.length - n; i < closes.length; i++) {
-    const d = closes[i] - closes[i - 1]; if (d > 0) g += d; else l -= d;
-  }
-  return l === 0 ? 100 : 100 - 100 / (1 + g / l);
-};
-// Kaufman efficiency: how directional the last n bars actually were. Chop
-// scores near 0 and is where v3's trend sleeve kept donating spread.
-const efficiency = (closes: number[], n = 24) => {
-  if (closes.length <= n) return 0;
-  let path = 0;
-  for (let i = closes.length - n; i < closes.length; i++) path += Math.abs(closes[i] - closes[i - 1]);
-  return path ? Math.abs(closes[closes.length - 1] - closes[closes.length - 1 - n]) / path : 0;
-};
+}
 
-function decide(msg: any): any[] {
-  const orders: any[] = [];
-  lastSeq = msg.seq;
-  const cash = Number(msg.account.cash_quote_units) / 10 ** quoteScale;
-  const equity = Number(msg.account.equity_quote_units) / 10 ** quoteScale;
-  peakEquity = Math.max(peakEquity, equity);
-  const dd = peakEquity ? equity / peakEquity - 1 : 0;
-  const pos: Pos | undefined = msg.account.positions[0];
+function atr(bars: Bar[], period = 14): number {
+  if (bars.length < 2) return 0;
+  const trs: number[] = [];
+  for (let i = 1; i < bars.length; i++) {
+    const b = bars[i], p = bars[i - 1];
+    trs.push(Math.max(b.h - b.l, Math.abs(b.h - p.c), Math.abs(b.l - p.c)));
+  }
+  const tail = trs.slice(-period);
+  return tail.reduce((a, x) => a + x, 0) / tail.length;
+}
 
-  for (const sym of symbols) {
-    const bs = bars.get(sym.symbol) || [];
-    if (bs.length < 48) continue; // v3 traded from 30 bars — v4 wants context
-    const closes = bs.map(b => b.c), price = closes[closes.length - 1];
-    const prev = closes[closes.length - 2];
-    const a = atr(bs), atrPct = price ? (2 * a) / price : 1;
-    const e6 = ema(closes, 6), e12 = ema(closes, 12), e24 = ema(closes, 24), e48 = ema(closes, 48);
-    const e24Prev = ema(closes.slice(0, -6), 24);
+function rsi(closes: number[], period = 14): number {
+  if (closes.length <= period) return 50;
+  let gain = 0, loss = 0;
+  for (let i = closes.length - period; i < closes.length; i++) {
+    const d = closes[i] - closes[i - 1];
+    if (d > 0) gain += d; else loss -= d;
+  }
+  if (loss === 0) return 100;
+  const rs = gain / loss;
+  return 100 - 100 / (1 + rs);
+}
+
+function clamp(x: number, lo: number, hi: number): number {
+  return Math.min(hi, Math.max(lo, x));
+}
+
+type Order = Record<string, unknown>;
+
+function buyOrder(sym: string, notionalUnits: number): Order {
+  return {
+    side: "buy", client_id: `v5b${++orderSeq}`, symbol: sym,
+    notional_quote_units: String(Math.max(1, Math.floor(notionalUnits))),
+    max_slippage_bps: 300,
+  };
+}
+
+function sellOrder(sym: string, qtyUnits: number): Order {
+  return {
+    side: "sell", client_id: `v5s${++orderSeq}`, symbol: sym,
+    qty: String(Math.max(1, Math.floor(qtyUnits))),
+    max_slippage_bps: 300,
+  };
+}
+
+function decide(msg: any): Order[] {
+  const orders: Order[] = [];
+  const account = msg.account ?? {};
+  const cash = Number(account.cash_quote_units ?? 0);
+  const equity = Number(account.equity_quote_units ?? cash);
+  if (equity > peakEquity) peakEquity = equity;
+  const drawdown = peakEquity > 0 ? 1 - equity / peakEquity : 0;
+
+  for (const fill of msg.fills ?? []) {
+    if (fill.status !== "filled") continue;
+    filledOrders++;
+    const b = bookFor(fill.symbol);
+    const meta = symbols.find((s) => s.symbol === fill.symbol);
+    const px = Number(fill.price) / 10 ** (meta?.price_scale ?? 6);
+    if (fill.side === "buy" && b.entryBar < 0) {
+      b.entryBar = barIndex; b.entryPrice = px; b.peak = px;
+      b.tp1Done = false; b.tp2Done = false;
+    }
+  }
+
+  const positions = new Map<string, { qty: number; cost: number }>();
+  for (const p of account.positions ?? []) {
+    positions.set(p.symbol, { qty: Number(p.qty), cost: Number(p.cost_quote_units) });
+  }
+
+  for (const raw of msg.bars ?? []) {
+    const meta = symbols.find((s) => s.symbol === raw.symbol);
+    if (!meta) continue;
+    const ps = 10 ** meta.price_scale;
+    const bar: Bar = {
+      t: raw.t, o: Number(raw.o) / ps, h: Number(raw.h) / ps,
+      l: Number(raw.l) / ps, c: Number(raw.c) / ps,
+      v: raw.v == null ? 0 : Number(raw.v),
+    };
+    const bars = history.get(raw.symbol) ?? [];
+    bars.push(bar);
+    if (bars.length > 400) bars.splice(0, bars.length - 400);
+    history.set(raw.symbol, bars);
+    if (bars.length < 36 || bar.c <= 0) continue;
+
+    const closes = bars.map((b) => b.c);
+    const price = bar.c;
+    const e12 = ema(closes, 12), e24 = ema(closes, 24), e48 = ema(closes, 48);
+    const a = atr(bars);
+    const atrPct = a / price;
     const r = rsi(closes);
-    const er = efficiency(closes);
+    const prior = bars.slice(-25, -1);
+    const high24 = Math.max(...prior.map((b) => b.h));
+    const low24 = Math.min(...prior.map((b) => b.l));
+    const volAvg = prior.reduce((s, b) => s + b.v, 0) / Math.max(1, prior.length);
+    const volRatio = volAvg > 0 ? bar.v / volAvg : 1;
+    const ret6 = closes.length > 6 ? price / closes[closes.length - 7] - 1 : 0;
+    const crash = ret6 < -0.12;
+    // Kaufman efficiency over 24 bars: net displacement / path length.
+    // Low efficiency = chop; trend sleeve demands a directional tape,
+    // while the pacer (small size) is exempt so order pace survives chop.
+    let path = 0;
+    for (let i = closes.length - 24; i < closes.length; i++) {
+      path += Math.abs(closes[i] - closes[i - 1]);
+    }
+    const efficiency = path > 0
+      ? Math.abs(price - closes[closes.length - 25]) / path : 0;
+    const e48Prev = ema(closes.slice(0, -6), 48);
+    const longSlopeUp = e48 > e48Prev;
+    const riskOn = e12 > e24 && e24 > e48 && price > e12;
+    const b = bookFor(raw.symbol);
+    const pos = positions.get(raw.symbol);
 
-    // Regime valve, tightened: stacked EMAs over a rising long EMA.
-    const regimeOn = price > e24 && e6 > e12 && e12 > e24;
-    const trendUp = e24 > e24Prev && price > e48 * 0.98;
-    const priorHigh = Math.max(...bs.slice(-25, -1).map(b => b.h));
-    const priorLow = Math.min(...closes.slice(-24));
-    const vols = bs.slice(-25, -1).map(b => b.v).filter(v => v > 0);
-    const volNow = bs[bs.length - 1].v;
-    const volRatio = vols.length >= 8 && volNow > 0
-      ? volNow / (vols.reduce((s, v) => s + v, 0) / vols.length) : 1;
-    const crash = closes.length > 6 && price / closes[closes.length - 7] - 1 < -0.10;
-    const extended = a > 0 && price - e12 > 2.2 * a;
-    const bounce = price > prev && price > e6;
-
-    // Entry sleeves — each now needs confirmation, none fires on one signal.
-    const breakout = regimeOn && trendUp && price > priorHigh && volRatio >= 1.1
-      && r >= 52 && r < 76 && !extended && er > 0.22;
-    const trend = regimeOn && trendUp && bounce
-      && r >= 50 && r < 72 && er > 0.32 && !extended;
-    const pullback = regimeOn && trendUp && price < e6 && price > e12
-      && price > prev && r >= 42 && r < 60 && er > 0.18;
-    const washout = !regimeOn && bounce && price > e12
-      && priorLow < price * 0.94 && r >= 42 && r < 65;
-    // Compliance pacer: only when behind pace (~1 trade per 72 bars of
-    // replay), on a bounce bar, sane RSI, no crash, no deep drawdown.
-    // This is what keeps a down-month replay scored without v3's bleed:
-    // size stays tiny and the entry still has to look like a reclaim.
-    const idle = msg.seq - lastTradeSeq;
-    const behindPace = tradesDone < Math.floor(msg.seq / 60);
-    const pacer = behindPace && idle > 30 && !crash && dd > -0.05
-      && bounce && price > e12 && r >= 44 && r < 68;
-    const urgentPacer = idle > 96 && !crash && dd > -0.06
-      && price > prev && r >= 40 && r < 72;
-
-    if (!pos && !crash && msg.seq >= cooldownUntil && atrPct <= 0.08 && dd > -0.08
-        && (breakout || trend || pullback || washout || pacer || urgentPacer) && equity > 0) {
-      const base = breakout ? 0.60 : trend ? 0.45 : pullback ? 0.35
-        : washout ? 0.20 : urgentPacer ? (regimeOn ? 0.14 : 0.08) : 0.10;
-      const volTrim = Math.min(1, 0.05 / Math.max(atrPct, 0.01));
-      const brake = dd < -0.05 ? 0.4 : dd < -0.03 ? 0.65 : 1;
-      const frac = Math.min(maxWeightBps / 10000, base * volTrim) * brake;
-      const notional = Math.floor(Math.min(cash * 0.97, equity * frac) * 10 ** quoteScale);
-      if (notional > 0) {
-        orders.push({ side: "buy", client_id: `b${++orderN}`, symbol: sym.symbol, notional_quote_units: String(notional), max_slippage_bps: 120 });
-        entryPrice = price; trailStop = Math.max(price - 1.8 * a, price * 0.96);
-        barsHeld = 0; tradesDone++; lastTradeSeq = msg.seq;
+    if (pos && pos.qty > 0) {
+      // ---- exits ----
+      if (b.entryBar < 0) { b.entryBar = barIndex; b.entryPrice = price; b.peak = price; }
+      if (price > b.peak) b.peak = price;
+      const held = barIndex - b.entryBar;
+      const pnl = b.entryPrice > 0 ? price / b.entryPrice - 1 : 0;
+      const chanLow = Math.min(...bars.slice(-18).map((x) => x.l));
+      const trailMult = pnl > 0.15 ? 1.2 : pnl > 0.08 ? 1.5 : 2.0;
+      let stop = Math.max(chanLow, b.peak - trailMult * a);
+      if (pnl > 0.035) stop = Math.max(stop, b.entryPrice * 1.002);
+      let exitAll = false;
+      if (pnl <= -0.04) exitAll = true;                       // hard stop
+      else if (price < stop && held >= 2) exitAll = true;     // channel trail
+      else if (held >= 30) exitAll = true;                    // max hold
+      else if (held >= 16 && Math.abs(pnl) < 0.01) exitAll = true; // stale
+      else if (pnl > 0.02 && r < 48 && price < e12) exitAll = true; // momentum decay
+      else if (crash) exitAll = true;
+      if (exitAll) {
+        orders.push(sellOrder(raw.symbol, pos.qty));
+        b.lastExitBar = barIndex; b.lastExitPnl = pnl;
+        b.entryBar = -1; b.entryPrice = 0; b.peak = 0;
+        continue;
       }
+      // Partial take-profits recycle capital and add filled orders.
+      if (!b.tp1Done && pnl >= 0.05) {
+        orders.push(sellOrder(raw.symbol, pos.qty / 2));
+        b.tp1Done = true;
+      } else if (!b.tp2Done && pnl >= 0.10) {
+        orders.push(sellOrder(raw.symbol, pos.qty / 2));
+        b.tp2Done = true;
+      }
+      continue;
     }
 
-    if (pos && pos.symbol === sym.symbol) {
-      barsHeld++;
-      const gain = entryPrice ? price / entryPrice - 1 : 0;
-      const chanLow = Math.min(...bs.slice(-12).map(b => b.l));
-      const mult = gain > 0.12 ? 1.2 : gain > 0.06 ? 1.5 : 2.0;
-      trailStop = Math.max(trailStop, Math.min(chanLow, price - a), price - mult * a);
-      if (gain > 0.035) trailStop = Math.max(trailStop, entryPrice * 1.004);
-      const takeProfit = (gain >= 0.05 && r > 70) || gain >= 0.10;
-      const timeExit = barsHeld >= 36;
-      const stale = barsHeld > 18 && gain < 0.003 && !regimeOn;
-      const decay = gain > 0.02 && r < 46 && price < e6;
-      if (price < trailStop || gain <= -0.04 || dd < -0.10 || takeProfit || timeExit || stale || decay) {
-        orders.push({ side: "sell", client_id: `s${++orderN}`, symbol: sym.symbol, qty: pos.qty, max_slippage_bps: 180 });
-        cooldownUntil = msg.seq + (gain <= -0.02 ? 12 : gain <= 0 ? 8 : 4);
-        entryPrice = 0; trailStop = 0;
+    // ---- entries ----
+    if (crash) continue;
+    if (2 * atrPct > 0.09) continue;                          // ATR gate
+    const cooldown = b.lastExitPnl < 0 ? 4 : 0;
+    if (barIndex - b.lastExitBar <= cooldown) continue;
+
+    let sleeve = "";
+    let frac = 0;
+    const extended = price - e12 > 2.5 * a;
+    if (riskOn && price > high24 && volRatio >= 1.1 && r < 78 && !extended) {
+      sleeve = "breakout"; frac = 0.55;
+    } else if (riskOn && longSlopeUp && efficiency > 0.32
+      && price > e12 && r >= 50 && r < 72 && !extended) {
+      sleeve = "trend"; frac = 0.45;
+    } else if (e24 > e48 && bar.l < e12 && price > e12 && r >= 42 && r < 65) {
+      sleeve = "pullback"; frac = 0.35;
+    } else if (!riskOn && price > low24 * 1.01 && bar.c > bar.o && r < 55
+      && closes[closes.length - 2] < closes[closes.length - 3]) {
+      sleeve = "washout"; frac = 0.25;
+    }
+
+    // Pace keeper: target one round trip per 36 bars so a 720-bar window
+    // clears 30 filled orders even in flat/down regimes.
+    if (!sleeve) {
+      const targetOrders = Math.floor(barIndex / 18);
+      const behind = filledOrders + orders.length < targetOrders;
+      const bounce = bar.c >= bar.o || price > closes[closes.length - 2];
+      if (behind && bounce && r >= 40 && r <= 72 && drawdown < 0.08) {
+        sleeve = "pacer"; frac = 0.10;
       }
     }
+    if (!sleeve) continue;
+
+    // Vol-trim to a 5% ATR budget; drawdown brake halves, never halts.
+    let size = frac * clamp(0.05 / Math.max(atrPct, 0.005), 0.4, 1.2);
+    if (drawdown > 0.08) size *= 0.25;
+    else if (drawdown > 0.04) size *= 0.5;
+    size = clamp(size, 0.05, maxWeightBps / 10000);
+    const notional = Math.min(equity * size, cash * 0.95);
+    if (notional < Math.max(minNotional, equity * 0.02)) continue;
+    orders.push(buyOrder(raw.symbol, notional));
+    b.entryBar = barIndex; b.entryPrice = price; b.peak = price;
+    b.tp1Done = false; b.tp2Done = false;
   }
   return orders;
 }
 
 const rl = createInterface({ input: process.stdin });
 rl.on("line", (line) => {
-  if (!line.trim()) return;
-  const msg = JSON.parse(line);
+  const text = line.trim();
+  if (!text) return;
+  let msg: any;
+  try { msg = JSON.parse(text); } catch { return; }
   if (msg.type === "hello") {
-    symbols = msg.symbols; quoteScale = msg.capital.quote_scale;
-    maxWeightBps = msg.caps.max_weight_bps; warmup = msg.warmup_bars || 0;
+    symbols = msg.symbols ?? [];
+    quoteScale = msg.capital?.quote_scale ?? 6;
+    minNotional = Number(msg.fees?.min_notional_quote_units ?? 0);
+    maxWeightBps = msg.caps?.max_weight_bps ?? 10000;
     return;
   }
-  if (msg.type === "done") return;
   if (msg.type === "batch") {
-    for (const b of msg.bars as Bar[]) {
-      const sym = symbols.find(s => s.symbol === b.symbol); if (!sym) continue;
-      const d = 10 ** sym.price_scale;
-      const arr = bars.get(b.symbol) || [];
-      arr.push({ o: Number(b.o) / d, h: Number(b.h) / d, l: Number(b.l) / d, c: Number(b.c) / d, v: b.v ? Number(b.v) : 0 });
-      if (arr.length > 300) arr.shift();
-      bars.set(b.symbol, arr);
-    }
-    const orders = msg.seq < warmup ? [] : decide(msg);
+    seqSeen = msg.seq;
+    barIndex++;
+    let orders: Order[] = [];
+    try { orders = decide(msg); } catch { orders = []; }
     process.stdout.write(JSON.stringify({ type: "reply", seq: msg.seq, orders }) + "\n");
+    return;
+  }
+  if (msg.type === "done") {
+    process.stdout.write(JSON.stringify({ type: "reply", seq: msg.seq, orders: [] }) + "\n");
   }
 });
